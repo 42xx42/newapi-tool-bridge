@@ -1,8 +1,8 @@
 # newapi-tool-bridge
 
-OpenAI / Anthropic 兼容的 tool-calling 桥接代理。
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0) [![Community](https://img.shields.io/badge/Community-Linux.do-orange.svg)](https://linux.do)
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+OpenAI / Anthropic 兼容的 tool-calling 桥接代理。
 
 将不支持原生 tool calling 的上游 API 包装为支持 `tools` / `tool_choice` / `parallel_tool_calls` 的 OpenAI 兼容端点，同时支持 Anthropic Messages API (`/v1/messages`) 的完整转换。
 
@@ -27,6 +27,8 @@ OpenAI / Anthropic 兼容的 tool-calling 桥接代理。
 - XML 函数调用解析 (ElementTree + regex fallback)
 
 Toolify 同样采用 GPL-3.0-or-later 许可证。
+
+感谢 [Linux.do](https://linux.do) 社区对项目的支持与贡献。
 
 ## 快速开始
 
