@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
+import secrets
+import string
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -84,6 +88,80 @@ def _normalize_requested_model_name(value: str) -> str:
     return normalized
 
 
+def _generate_trigger_signal() -> str:
+    tag = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(4))
+    return f"<Function_{tag}_Start/>"
+
+
+def _remove_think_blocks(text: str) -> str:
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+
+
+def _find_trigger_signal_outside_think(text: str, trigger_signal: str) -> int:
+    pos = 0
+    while True:
+        idx = text.find(trigger_signal, pos)
+        if idx < 0:
+            return -1
+        depth = 0
+        in_tag = False
+        valid = True
+        for i in range(idx):
+            if text[i] == "<":
+                if i + 7 <= len(text) and text[i:i+7] == "</think":
+                    if depth > 0:
+                        depth -= 1
+                    in_tag = True
+                    continue
+                if i + 7 <= len(text) and text[i:i+7] == "<think>":
+                    depth += 1
+                    continue
+                in_tag = True
+            elif text[i] == ">" and in_tag:
+                in_tag = False
+        if depth == 0:
+            return idx
+        pos = idx + len(trigger_signal)
+    return -1
+
+
+_THINK_OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
+class StreamingFunctionCallDetector:
+    __slots__ = ("trigger_signal", "buffer", "trigger_detected", "think_depth", "think_open_re", "think_close_re")
+
+    def __init__(self, trigger_signal: str) -> None:
+        self.trigger_signal = trigger_signal
+        self.buffer = ""
+        self.trigger_detected = False
+        self.think_depth = 0
+
+    def process_chunk(self, content: str) -> tuple[bool, str]:
+        if self.trigger_detected:
+            self.buffer += content
+            return True, ""
+        self.buffer += content
+        search_start = max(0, len(self.buffer) - len(content) - len(self.trigger_signal))
+        region = self.buffer[search_start:]
+        for i, ch in enumerate(region):
+            if ch == "<":
+                if region[i:i+7].lower() == "<think>":
+                    self.think_depth += 1
+                elif region[i:i+8].lower() == "</think>":
+                    if self.think_depth > 0:
+                        self.think_depth -= 1
+        if self.think_depth > 0:
+            return False, content
+        if self.trigger_signal in self.buffer:
+            idx = self.buffer.find(self.trigger_signal)
+            self.trigger_detected = True
+            before = self.buffer[:idx]
+            return True, before
+        return False, content
+
+
 @dataclass
 class AppConfig:
     host: str = "0.0.0.0"
@@ -97,6 +175,9 @@ class AppConfig:
     native_tool_models: set[str] = field(default_factory=set)
     public_model_ids: list[str] = field(default_factory=list)
     tool_prompt_preamble: str = "You are behind a compatibility bridge for structured tool calling."
+    trigger_signal: str = ""
+    fc_error_retry: bool = True
+    fc_error_retry_max_attempts: int = 3
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -129,6 +210,12 @@ class AppConfig:
                 os.environ.get("TOOL_PROMPT_PREAMBLE")
                 or "You are behind a compatibility bridge for structured tool calling."
             ).strip(),
+            trigger_signal=(
+                os.environ.get("TRIGGER_SIGNAL", "").strip()
+                or _generate_trigger_signal()
+            ),
+            fc_error_retry=_parse_bool(os.environ.get("FC_ERROR_RETRY"), True),
+            fc_error_retry_max_attempts=_parse_int(os.environ.get("FC_ERROR_RETRY_MAX_ATTEMPTS"), 3),
         )
         if not config.upstream_base_url:
             raise ConfigError("UPSTREAM_BASE_URL must not be empty")
@@ -565,6 +652,7 @@ def _anthropic_message_from_openai_response(
     upstream_response: dict[str, Any],
     requested_model: str,
     had_tools: bool = False,
+    trigger_signal: str = "",
 ) -> dict[str, Any]:
     choices = upstream_response.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -587,7 +675,13 @@ def _anthropic_message_from_openai_response(
 
     native_tool_calls = _normalize_openai_tool_calls(message.get("tool_calls"))
     raw_content = _serialize_content(message.get("content"))
-    parsed_output = _parse_virtual_tool_output(raw_content) if had_tools and not native_tool_calls else None
+
+    parsed_output: ParsedAssistantOutput | None = None
+    if had_tools and not native_tool_calls:
+        if trigger_signal:
+            parsed_output = _parse_function_calls_xml(raw_content, trigger_signal)
+        if parsed_output is None:
+            parsed_output = _parse_virtual_tool_output(raw_content) if had_tools and not native_tool_calls else None
 
     tool_calls_to_emit = native_tool_calls
     if parsed_output and parsed_output.tool_calls:
@@ -659,6 +753,7 @@ def _build_tool_instruction(
     tool_choice: Any,
     parallel_tool_calls: bool,
     preamble: str,
+    trigger_signal: str,
 ) -> str:
     tool_defs: list[dict[str, Any]] = []
     for tool in tools:
@@ -677,20 +772,31 @@ def _build_tool_instruction(
         preamble,
         "Available tools:",
         json.dumps(tool_defs, ensure_ascii=False, indent=2),
-        'When you need tools, output only raw JSON: {"assistant_response": null, "tool_calls": [{"name": "tool_name", "arguments": {...}}]}',
-        'When you can answer directly, output only raw JSON: {"assistant_response": "your answer", "tool_calls": []}',
+        "",
+        "When you need to call tools, you MUST output in this EXACT format:",
+        f"1. First output the trigger signal: {trigger_signal}",
+        "2. Then output the function calls in XML:",
+        "<function_calls>",
+        "<function_call>",
+        "<tool>tool_name</tool>",
+        '<args_json>{"key": "value"}</args_json>',
+        "</function_call>",
+        "</function_calls>",
+        "",
+        "When you can answer directly without tools, just respond normally — do NOT output the trigger signal or XML.",
+        "",
         "Rules:",
-        "- Output raw JSON only, no markdown fences.",
-        "- tool_calls must be an array.",
-        "- arguments must be a JSON object.",
+        "- The trigger signal MUST appear before any XML function calls.",
+        "- The args_json value MUST be valid JSON.",
         "- Never invent tool names.",
+        "- You may call multiple tools by adding more <function_call> blocks.",
     ]
     if tool_choice == "required":
-        instructions.append("- You must call at least one tool.")
+        instructions.append("- You MUST call at least one tool.")
     elif isinstance(tool_choice, dict):
         function_payload = tool_choice.get("function")
         if isinstance(function_payload, dict) and isinstance(function_payload.get("name"), str):
-            instructions.append(f"- You must call the tool `{function_payload['name']}`.")
+            instructions.append(f"- You MUST call the tool `{function_payload['name']}`.")
     elif tool_choice == "none":
         instructions.append("- You must not call any tool.")
     if not parallel_tool_calls:
@@ -791,6 +897,146 @@ def _parse_virtual_tool_output(text: str) -> ParsedAssistantOutput | None:
                 tool_calls=tool_calls,
             )
     return None
+
+
+def _parse_function_calls_xml(text: str, trigger_signal: str) -> ParsedAssistantOutput | None:
+    cleaned = _remove_think_blocks(text)
+    trigger_idx = _find_trigger_signal_outside_think(cleaned, trigger_signal)
+    if trigger_idx < 0:
+        return None
+    before_trigger = cleaned[:trigger_idx].strip()
+    after_trigger = cleaned[trigger_idx + len(trigger_signal):].strip()
+
+    fc_block_match = re.search(r"<function_calls>(.*)</function_calls>", after_trigger, re.DOTALL)
+    if not fc_block_match:
+        fc_block_match = re.search(r"<function_calls>(.*)", after_trigger, re.DOTALL)
+        if not fc_block_match:
+            return None
+
+    fc_content = fc_block_match.group(1)
+    tool_calls: list[ParsedToolCall] = []
+
+    try:
+        wrapped = f"<function_calls>{fc_content}</function_calls>"
+        root = ET.fromstring(wrapped)
+        for call_elem in root.iter("function_call"):
+            tool_elem = call_elem.find("tool")
+            args_elem = call_elem.find("args_json")
+            if tool_elem is None or tool_elem.text is None:
+                continue
+            name = tool_elem.text.strip()
+            if not name:
+                continue
+            args_text = args_elem.text.strip() if args_elem is not None and args_elem.text else "{}"
+            args_text = re.sub(r"^<!\[CDATA\[(.*)\]\]>$", r"\1", args_text, flags=re.DOTALL)
+            try:
+                arguments = json.loads(args_text)
+            except json.JSONDecodeError:
+                arguments = {"input": args_text}
+            if not isinstance(arguments, dict):
+                arguments = {"input": arguments}
+            tool_calls.append(ParsedToolCall(name=name, arguments=arguments))
+    except ET.ParseError:
+        for m in re.finditer(r"<tool>\s*(.*?)\s*</tool>\s*<args_json>\s*(.*?)\s*</args_json>", fc_content, re.DOTALL):
+            name = m.group(1).strip()
+            args_text = re.sub(r"^<!\[CDATA\[(.*)\]\]>$", r"\1", m.group(2).strip(), flags=re.DOTALL)
+            try:
+                arguments = json.loads(args_text)
+            except json.JSONDecodeError:
+                arguments = {"input": args_text}
+            if not isinstance(arguments, dict):
+                arguments = {"input": arguments}
+            tool_calls.append(ParsedToolCall(name=name, arguments=arguments))
+
+    if not tool_calls:
+        return None
+
+    assistant_response = before_trigger or None
+    return ParsedAssistantOutput(assistant_response=assistant_response, tool_calls=tool_calls)
+
+
+def _validate_tool_args_basic(args: dict[str, Any], parameters: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    required = parameters.get("required")
+    if isinstance(required, list):
+        for field_name in required:
+            if field_name not in args:
+                errors.append(f"missing required parameter: {field_name}")
+    props = parameters.get("properties")
+    if isinstance(props, dict):
+        for key, value in args.items():
+            schema = props.get(key)
+            if not isinstance(schema, dict):
+                continue
+            expected_type = schema.get("type")
+            if not isinstance(expected_type, str):
+                continue
+            type_map = {"string": str, "number": (int, float), "integer": int, "boolean": bool, "array": list, "object": dict}
+            expected = type_map.get(expected_type)
+            if expected and not isinstance(value, expected):
+                errors.append(f"parameter {key} expected type {expected_type}, got {type(value).__name__}")
+    return errors
+
+
+def _validate_parsed_tools(tool_calls: list[ParsedToolCall], tools: list[dict[str, Any]]) -> list[str]:
+    errors: list[str] = []
+    tool_schemas: dict[str, dict[str, Any]] = {}
+    for tool in tools:
+        func = tool.get("function")
+        if isinstance(func, dict) and isinstance(func.get("name"), str):
+            tool_schemas[func["name"]] = func.get("parameters") or {"type": "object", "properties": {}}
+    for tc in tool_calls:
+        if tc.name not in tool_schemas:
+            errors.append(f"unknown tool: {tc.name}")
+            continue
+        param_errors = _validate_tool_args_basic(tc.arguments, tool_schemas[tc.name])
+        errors.extend(param_errors)
+    return errors
+
+
+def _classify_fc_failure(text: str, trigger_signal: str) -> str:
+    cleaned = _remove_think_blocks(text)
+    trigger_idx = _find_trigger_signal_outside_think(cleaned, trigger_signal)
+    if trigger_idx < 0:
+        return "no_fc"
+    after = cleaned[trigger_idx + len(trigger_signal):].strip()
+    if "<function_calls>" in after and "</function_calls>" not in after:
+        return "truncated"
+    return "syntax_error"
+
+
+def _diagnose_fc_parse_error(text: str, trigger_signal: str) -> str:
+    failure_type = _classify_fc_failure(text, trigger_signal)
+    if failure_type == "no_fc":
+        return "No function call trigger signal found in model output."
+    if failure_type == "truncated":
+        return "Function call XML was truncated — opening tag found but no closing tag."
+    return "Function call XML has syntax errors — structure is malformed."
+
+
+def _get_fc_error_retry_prompt(error_diagnosis: str, original_output: str, trigger_signal: str) -> str:
+    return (
+        f"Your previous function call output had a syntax error:\n"
+        f"{error_diagnosis}\n\n"
+        f"Your previous output was:\n{original_output}\n\n"
+        f"Please try again. Output the function call using the exact format:\n"
+        f"{trigger_signal}\n"
+        f"<function_calls>\n"
+        f"<function_call>\n"
+        f"<tool>tool_name</tool>\n"
+        f"<args_json>{{\"key\": \"value\"}}</args_json>\n"
+        f"</function_call>\n"
+        f"</function_calls>\n\n"
+        f"Ensure valid XML structure and valid JSON in args_json."
+    )
+
+
+def _get_fc_continuation_prompt(original_output: str) -> str:
+    return (
+        f"Your previous function call output was truncated. Continue from where you left off:\n\n"
+        f"{original_output}\n\n"
+        f"Continue outputting the function call XML, starting from the point where it was cut off."
+    )
 
 
 class BridgeHTTPServer(ThreadingHTTPServer):
@@ -911,6 +1157,457 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
             headers["Accept"] = self.headers["Accept"]
         return headers
 
+    def _open_upstream_http_connection(self) -> http.client.HTTPConnection:
+        parsed = parse.urlsplit(self.config.upstream_base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port
+        if parsed.scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.config.upstream_timeout_seconds)
+        return http.client.HTTPConnection(host, port, timeout=self.config.upstream_timeout_seconds)
+
+    def _stream_virtual_tool_call(
+        self,
+        payload: dict[str, Any],
+        requested_model: str,
+        trigger_signal: str,
+        tools: list[dict[str, Any]],
+        original_messages: list[dict[str, Any]],
+    ) -> None:
+        upstream_payload = dict(payload)
+        upstream_model = self.config.resolve_upstream_model(requested_model)
+        upstream_payload["model"] = upstream_model
+        upstream_payload["stream"] = True
+        upstream_payload.pop("tools", None)
+        upstream_payload.pop("tool_choice", None)
+        upstream_payload.pop("parallel_tool_calls", None)
+        upstream_payload.pop("stream_options", None)
+        upstream_payload.pop("functions", None)
+        upstream_payload.pop("function_call", None)
+
+        upstream_body = json.dumps(upstream_payload, ensure_ascii=False).encode("utf-8")
+        headers = self._build_upstream_headers(upstream_body)
+        conn = self._open_upstream_http_connection()
+        try:
+            conn.request("POST", "/v1/chat/completions", body=upstream_body, headers=headers)
+            resp = conn.getresponse()
+        except Exception as exc:
+            conn.close()
+            raise UpstreamHTTPError(502, str(exc).encode("utf-8"), {}) from exc
+
+        if resp.status != HTTPStatus.OK:
+            body_bytes = resp.read()
+            conn.close()
+            raise UpstreamHTTPError(resp.status, body_bytes, dict(resp.getheaders()))
+
+        self._start_sse_response()
+        base_chunk = {
+            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": requested_model,
+        }
+        role_sent = False
+
+        detector = StreamingFunctionCallDetector(trigger_signal)
+        accumulated_content = ""
+        reasoning_buffer = ""
+
+        def _emit_role() -> None:
+            nonlocal role_sent
+            if not role_sent:
+                self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]}, ensure_ascii=False))
+                role_sent = True
+
+        def _emit_text_delta(text: str) -> None:
+            _emit_role()
+            self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}, ensure_ascii=False))
+
+        def _emit_reasoning_delta(text: str) -> None:
+            _emit_role()
+            self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {"reasoning_content": text}, "finish_reason": None}]}, ensure_ascii=False))
+
+        try:
+            buffer = ""
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                buffer += chunk.decode("utf-8", errors="replace")
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line = line.strip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data_str = line[6:]
+                    if data_str.strip() == "[DONE]":
+                        continue
+                    try:
+                        sse_data = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = sse_data.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    delta = choices[0].get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    reasoning_delta = delta.get("reasoning_content")
+                    if isinstance(reasoning_delta, str) and reasoning_delta:
+                        reasoning_buffer += reasoning_delta
+                        _emit_reasoning_delta(reasoning_delta)
+                    content_delta = delta.get("content")
+                    if isinstance(content_delta, str) and content_delta:
+                        detected, text_to_yield = detector.process_chunk(content_delta)
+                        if detected:
+                            if text_to_yield:
+                                _emit_text_delta(text_to_yield)
+                            accumulated_content += content_delta
+                        else:
+                            _emit_text_delta(text_to_yield)
+                            accumulated_content += content_delta
+        finally:
+            conn.close()
+
+        full_content = accumulated_content
+        if detector.trigger_detected:
+            full_content = detector.buffer
+        else:
+            self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}, ensure_ascii=False))
+            self._write_sse_event("[DONE]")
+            return
+
+        parsed_output = _parse_function_calls_xml(full_content, trigger_signal)
+        if parsed_output is None:
+            parsed_output = _parse_virtual_tool_output(full_content)
+        if parsed_output is None and self.config.fc_error_retry:
+            upstream_model_for_retry = self.config.resolve_upstream_model(requested_model)
+            parsed_output = self._attempt_fc_parse_with_retry(
+                full_content, trigger_signal, tools, original_messages, upstream_model_for_retry,
+            )
+        if parsed_output and parsed_output.tool_calls:
+            validation_errors = _validate_parsed_tools(parsed_output.tool_calls, tools)
+            if validation_errors and self.config.fc_error_retry:
+                upstream_model_for_retry = self.config.resolve_upstream_model(requested_model)
+                parsed_output = self._attempt_fc_parse_with_retry(
+                    full_content, trigger_signal, tools, original_messages, upstream_model_for_retry,
+                )
+        if parsed_output and parsed_output.tool_calls:
+            self._write_sse_event(
+                json.dumps(
+                    {
+                        **base_chunk,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": idx,
+                                            "id": f"call_{uuid.uuid4().hex[:24]}",
+                                            "type": "function",
+                                            "function": {
+                                                "name": tc.name,
+                                                "arguments": json.dumps(tc.arguments, ensure_ascii=False, separators=(",", ":")),
+                                            },
+                                        }
+                                        for idx, tc in enumerate(parsed_output.tool_calls)
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            if parsed_output.assistant_response:
+                self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {"content": parsed_output.assistant_response}, "finish_reason": None}]}, ensure_ascii=False))
+            self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}, ensure_ascii=False))
+        else:
+            text = parsed_output.assistant_response if parsed_output and parsed_output.assistant_response else full_content
+            if text:
+                _emit_text_delta(text)
+            self._write_sse_event(json.dumps({**base_chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}, ensure_ascii=False))
+        self._write_sse_event("[DONE]")
+
+    def _emit_anthropic_text_delta(self, index: int, text: str) -> None:
+        self._write_named_sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "text_delta", "text": text},
+            },
+        )
+
+    def _emit_anthropic_thinking_delta(self, index: int, text: str) -> None:
+        self._write_named_sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "thinking_delta", "thinking": text},
+            },
+        )
+
+    def _emit_anthropic_signature_delta(self, index: int, signature: str) -> None:
+        self._write_named_sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "signature_delta", "signature": signature},
+            },
+        )
+
+    def _emit_anthropic_tool_use_block(self, index: int, tool_call_id: str, name: str, arguments: dict[str, Any]) -> None:
+        self._write_named_sse_event(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": tool_call_id,
+                    "name": name,
+                    "input": {},
+                },
+            },
+        )
+        tool_input = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        if tool_input:
+            self._write_named_sse_event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": tool_input},
+                },
+            )
+        self._write_named_sse_event("content_block_stop", {"type": "content_block_stop", "index": index})
+
+    def _stream_virtual_tool_call_anthropic(
+        self,
+        payload: dict[str, Any],
+        requested_model: str,
+        trigger_signal: str,
+        tools: list[dict[str, Any]],
+        original_messages: list[dict[str, Any]],
+    ) -> None:
+        upstream_payload = dict(payload)
+        upstream_model = self.config.resolve_upstream_model(requested_model)
+        upstream_payload["model"] = upstream_model
+        upstream_payload["stream"] = True
+        upstream_payload.pop("tools", None)
+        upstream_payload.pop("tool_choice", None)
+        upstream_payload.pop("parallel_tool_calls", None)
+        upstream_payload.pop("stream_options", None)
+        upstream_payload.pop("functions", None)
+        upstream_payload.pop("function_call", None)
+
+        upstream_body = json.dumps(upstream_payload, ensure_ascii=False).encode("utf-8")
+        headers = self._build_upstream_headers(upstream_body)
+        conn = self._open_upstream_http_connection()
+        try:
+            conn.request("POST", "/v1/chat/completions", body=upstream_body, headers=headers)
+            resp = conn.getresponse()
+        except Exception as exc:
+            conn.close()
+            raise UpstreamHTTPError(502, str(exc).encode("utf-8"), {}) from exc
+
+        if resp.status != HTTPStatus.OK:
+            body_bytes = resp.read()
+            conn.close()
+            raise UpstreamHTTPError(resp.status, body_bytes, dict(resp.getheaders()))
+
+        self._start_sse_response()
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        self._write_named_sse_event(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": requested_model,
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            },
+        )
+
+        detector = StreamingFunctionCallDetector(trigger_signal)
+        accumulated_content = ""
+        block_index = 0
+        thinking_started = False
+        text_started = False
+        reasoning_buffer = ""
+
+        def _start_thinking_block(text: str) -> None:
+            nonlocal block_index, thinking_started
+            if thinking_started:
+                self._emit_anthropic_thinking_delta(block_index, text)
+                return
+            self._write_named_sse_event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": block_index,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                },
+            )
+            self._emit_anthropic_thinking_delta(block_index, text)
+            thinking_started = True
+
+        def _end_thinking_block() -> None:
+            nonlocal block_index, thinking_started
+            if thinking_started:
+                sig = _build_thinking_signature(reasoning_buffer)
+                self._emit_anthropic_signature_delta(block_index, sig)
+                self._write_named_sse_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+                thinking_started = False
+
+        def _start_text_block(text: str) -> None:
+            nonlocal block_index, text_started
+            _end_thinking_block()
+            if text_started:
+                self._emit_anthropic_text_delta(block_index, text)
+                return
+            self._write_named_sse_event(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": block_index,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            )
+            self._emit_anthropic_text_delta(block_index, text)
+            text_started = True
+
+        try:
+            buffer = ""
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                buffer += chunk.decode("utf-8", errors="replace")
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line = line.strip()
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data_str = line[6:]
+                    if data_str.strip() == "[DONE]":
+                        continue
+                    try:
+                        sse_data = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = sse_data.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    delta = choices[0].get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    reasoning_delta = delta.get("reasoning_content")
+                    if isinstance(reasoning_delta, str) and reasoning_delta:
+                        reasoning_buffer += reasoning_delta
+                        _start_thinking_block(reasoning_delta)
+                    content_delta = delta.get("content")
+                    if isinstance(content_delta, str) and content_delta:
+                        detected, text_to_yield = detector.process_chunk(content_delta)
+                        if detected:
+                            if text_to_yield:
+                                _start_text_block(text_to_yield)
+                            accumulated_content += content_delta
+                        else:
+                            _start_text_block(text_to_yield)
+                            accumulated_content += content_delta
+        finally:
+            conn.close()
+
+        full_content = accumulated_content
+        if detector.trigger_detected:
+            full_content = detector.buffer
+            _end_thinking_block()
+            if text_started:
+                self._write_named_sse_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+                text_started = False
+        else:
+            _end_thinking_block()
+            if text_started:
+                self._write_named_sse_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+                text_started = False
+            self._write_named_sse_event(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": 0},
+                },
+            )
+            self._write_named_sse_event("message_stop", {"type": "message_stop"})
+            return
+
+        parsed_output = _parse_function_calls_xml(full_content, trigger_signal)
+        if parsed_output is None:
+            parsed_output = _parse_virtual_tool_output(full_content)
+        if parsed_output is None and self.config.fc_error_retry:
+            upstream_model_for_retry = self.config.resolve_upstream_model(requested_model)
+            parsed_output = self._attempt_fc_parse_with_retry(
+                full_content, trigger_signal, tools, original_messages, upstream_model_for_retry,
+            )
+
+        if parsed_output and parsed_output.tool_calls:
+            for tc in parsed_output.tool_calls:
+                tool_call_id = f"toolu_{uuid.uuid4().hex[:24]}"
+                self._emit_anthropic_tool_use_block(block_index, tool_call_id, tc.name, tc.arguments)
+                block_index += 1
+            if parsed_output.assistant_response:
+                self._write_named_sse_event(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": block_index,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                )
+                self._emit_anthropic_text_delta(block_index, parsed_output.assistant_response)
+                self._write_named_sse_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+            stop_reason = "tool_use"
+        else:
+            text = parsed_output.assistant_response if parsed_output and parsed_output.assistant_response else full_content
+            if text:
+                self._write_named_sse_event(
+                    "content_block_start",
+                    {
+                        "type": "content_block_start",
+                        "index": block_index,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                )
+                self._emit_anthropic_text_delta(block_index, text)
+                self._write_named_sse_event("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+            stop_reason = "end_turn"
+
+        self._write_named_sse_event(
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {"output_tokens": 0},
+            },
+        )
+        self._write_named_sse_event("message_stop", {"type": "message_stop"})
+
     def _proxy_upstream_raw(self, method: str, path: str, body: bytes | None = None) -> tuple[int, bytes, dict[str, str]]:
         req = request.Request(
             f"{self.config.upstream_base_url}{path}",
@@ -971,7 +1668,7 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
             return
         self._copy_upstream_response(status, response_body, headers)
 
-    def _build_transformed_payload(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str, bool]:
+    def _build_transformed_payload(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str, bool, str]:
         requested_model = str(payload.get("model") or "").strip()
         if not requested_model:
             raise ValueError("model is required")
@@ -981,6 +1678,7 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
         tool_choice = payload.get("tool_choice", "auto")
         parallel_tool_calls = bool(payload.get("parallel_tool_calls", True))
         stream = bool(payload.get("stream"))
+        trigger_signal = self.config.trigger_signal
 
         upstream_payload = dict(payload)
         upstream_payload["model"] = upstream_model
@@ -1001,13 +1699,64 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
                         tool_choice,
                         parallel_tool_calls,
                         self.config.tool_prompt_preamble,
+                        trigger_signal,
                     ),
                 }
             ]
         upstream_payload.update(self.config.upstream_extra_body)
-        return upstream_payload, requested_model, stream
+        return upstream_payload, requested_model, stream, trigger_signal
 
-    def _response_payload(self, upstream_response: dict[str, Any], requested_model: str, had_tools: bool) -> dict[str, Any]:
+    def _attempt_fc_parse_with_retry(
+        self,
+        text: str,
+        trigger_signal: str,
+        tools: list[dict[str, Any]],
+        original_messages: list[dict[str, Any]],
+        upstream_model: str,
+    ) -> ParsedAssistantOutput | None:
+        if not self.config.fc_error_retry:
+            return None
+        for attempt in range(self.config.fc_error_retry_max_attempts):
+            failure_type = _classify_fc_failure(text, trigger_signal)
+            if failure_type == "no_fc":
+                return None
+            diagnosis = _diagnose_fc_parse_error(text, trigger_signal)
+            self.log_message("FC parse retry attempt %d: %s", attempt + 1, diagnosis)
+            if failure_type == "truncated":
+                retry_prompt = _get_fc_continuation_prompt(text)
+            else:
+                retry_prompt = _get_fc_error_retry_prompt(diagnosis, text, trigger_signal)
+            retry_messages = original_messages + [
+                {"role": "assistant", "content": text},
+                {"role": "user", "content": retry_prompt},
+            ]
+            retry_payload: dict[str, Any] = {
+                "model": upstream_model,
+                "messages": retry_messages,
+                "stream": False,
+            }
+            retry_payload.update(self.config.upstream_extra_body)
+            try:
+                retry_response = self._call_upstream_chat(retry_payload)
+            except (UpstreamHTTPError, ValueError):
+                continue
+            choices = retry_response.get("choices")
+            if not isinstance(choices, list) or not choices:
+                continue
+            message = choices[0].get("message")
+            if not isinstance(message, dict):
+                continue
+            retry_text = _serialize_content(message.get("content"))
+            parsed = _parse_function_calls_xml(retry_text, trigger_signal)
+            if parsed and parsed.tool_calls:
+                validation_errors = _validate_parsed_tools(parsed.tool_calls, tools)
+                if not validation_errors:
+                    return parsed
+                self.log_message("FC retry validation errors: %s", "; ".join(validation_errors))
+            text = retry_text
+        return None
+
+    def _response_payload(self, upstream_response: dict[str, Any], requested_model: str, had_tools: bool, trigger_signal: str = "", tools: list[dict[str, Any]] | None = None, original_messages: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         choices = upstream_response.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError("upstream returned no choices")
@@ -1015,7 +1764,20 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
         if not isinstance(message, dict):
             raise ValueError("upstream returned invalid message")
         raw_content = _serialize_content(message.get("content"))
-        parsed_output = _parse_virtual_tool_output(raw_content) if had_tools else None
+        reasoning_content = message.get("reasoning_content")
+
+        parsed_output: ParsedAssistantOutput | None = None
+        if had_tools and trigger_signal:
+            parsed_output = _parse_function_calls_xml(raw_content, trigger_signal)
+            if parsed_output is None:
+                parsed_output = _parse_virtual_tool_output(raw_content)
+            if parsed_output is None and tools is not None and original_messages is not None:
+                upstream_model = str(upstream_response.get("model") or "")
+                parsed_output = self._attempt_fc_parse_with_retry(
+                    raw_content, trigger_signal, tools, original_messages, upstream_model,
+                )
+        elif had_tools:
+            parsed_output = _parse_virtual_tool_output(raw_content)
 
         response_message: dict[str, Any]
         finish_reason = "stop"
@@ -1041,6 +1803,8 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
                 "role": "assistant",
                 "content": parsed_output.assistant_response if parsed_output and parsed_output.assistant_response is not None else raw_content,
             }
+            if isinstance(reasoning_content, str) and reasoning_content.strip():
+                response_message["reasoning_content"] = reasoning_content
 
         payload = {
             "id": str(upstream_response.get("id") or f"chatcmpl-{uuid.uuid4().hex}"),
@@ -1288,15 +2052,26 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
                 elif not has_tools and not has_tool_history:
                     upstream_response = self._call_upstream_chat_for_requested_model(upstream_openai_payload, requested_model)
                 else:
-                    upstream_payload, _, _ = self._build_transformed_payload(upstream_openai_payload)
+                    upstream_payload, _, _, trigger_signal = self._build_transformed_payload(upstream_openai_payload)
+                    if stream_requested and (has_tools or has_tool_history):
+                        tools = openai_payload.get("tools") if isinstance(openai_payload.get("tools"), list) else []
+                        self._stream_virtual_tool_call_anthropic(
+                            upstream_openai_payload, requested_model, trigger_signal, tools,
+                            upstream_payload.get("messages", []),
+                        )
+                        return
                     upstream_response = self._call_upstream_chat(upstream_payload)
                     if requested_model != str(upstream_response.get("model") or "").strip():
                         upstream_response["model"] = requested_model
 
+                trigger_signal_for_anthropic = ""
+                if (has_tools or has_tool_history) and not self.config.should_passthrough_native_tools(requested_model):
+                    trigger_signal_for_anthropic = self.config.trigger_signal
                 anthropic_payload = _anthropic_message_from_openai_response(
                     upstream_response,
                     requested_model,
                     had_tools=(has_tools or has_tool_history),
+                    trigger_signal=trigger_signal_for_anthropic,
                 )
                 if stream_requested:
                     self._send_streamed_anthropic_message(anthropic_payload)
@@ -1327,9 +2102,21 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
                 self._copy_upstream_response(status, response_body, headers)
                 return
 
-            upstream_payload, requested_model, stream = self._build_transformed_payload(payload)
+            upstream_payload, requested_model, stream, trigger_signal = self._build_transformed_payload(payload)
+            tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+            if stream and has_tools:
+                self._stream_virtual_tool_call(
+                    payload, requested_model, trigger_signal, tools,
+                    upstream_payload.get("messages", []),
+                )
+                return
             upstream_response = self._call_upstream_chat(upstream_payload)
-            response_payload = self._response_payload(upstream_response, requested_model, has_tools)
+            response_payload = self._response_payload(
+                upstream_response, requested_model, has_tools,
+                trigger_signal=trigger_signal if has_tools else "",
+                tools=tools if has_tools else None,
+                original_messages=upstream_payload.get("messages") if has_tools else None,
+            )
             if stream:
                 self._send_streamed_completion(response_payload)
                 return
