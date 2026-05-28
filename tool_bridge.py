@@ -32,7 +32,9 @@ import json
 import os
 import re
 import secrets
+import socket
 import string
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -203,6 +205,7 @@ class AppConfig:
     trigger_signal: str = ""
     fc_error_retry: bool = True
     fc_error_retry_max_attempts: int = 3
+    max_concurrent_requests: int = 64
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -241,6 +244,7 @@ class AppConfig:
             ),
             fc_error_retry=_parse_bool(os.environ.get("FC_ERROR_RETRY"), True),
             fc_error_retry_max_attempts=_parse_int(os.environ.get("FC_ERROR_RETRY_MAX_ATTEMPTS"), 3),
+            max_concurrent_requests=_parse_int(os.environ.get("MAX_CONCURRENT_REQUESTS"), 64),
         )
         if not config.upstream_base_url:
             raise ConfigError("UPSTREAM_BASE_URL must not be empty")
@@ -1067,6 +1071,10 @@ def _get_fc_continuation_prompt(original_output: str) -> str:
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
+    def server_bind(self) -> None:
+        super().server_bind()
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
     def __init__(
         self,
         server_address: tuple[str, int],
@@ -1075,6 +1083,7 @@ class BridgeHTTPServer(ThreadingHTTPServer):
     ) -> None:
         super().__init__(server_address, request_handler_class)
         self.bridge_config = config
+        self._concurrency_sem = threading.Semaphore(config.max_concurrent_requests)
 
 
 class ToolBridgeHandler(BaseHTTPRequestHandler):
@@ -1138,6 +1147,7 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", headers.get("Content-Type", "application/octet-stream"))
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", headers.get("Cache-Control", "no-store"))
+        self.send_header("Connection", "close")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         if self.command != "HEAD":
@@ -2037,26 +2047,41 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        if self._request_path() == "/health":
-            self._send_json(HTTPStatus.OK, {"ok": True})
+        if not self.server._concurrency_sem.acquire(blocking=False):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"message": "too many concurrent requests", "type": "server_busy"}})
             return
-        if self._request_path() == "/v1/models" and self.config.list_public_model_ids():
-            self._send_json(HTTPStatus.OK, self._models_payload())
-            return
-        status, body, headers = self._proxy_upstream_raw("GET", self.path)
-        self._copy_upstream_response(status, body, headers)
+        try:
+            if self._request_path() == "/health":
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if self._request_path() == "/v1/models" and self.config.list_public_model_ids():
+                self._send_json(HTTPStatus.OK, self._models_payload())
+                return
+            status, body, headers = self._proxy_upstream_raw("GET", self.path)
+            self._copy_upstream_response(status, body, headers)
+        finally:
+            self.server._concurrency_sem.release()
 
     def do_HEAD(self) -> None:
-        if self._request_path() == "/health":
-            self._send_json(HTTPStatus.OK, {"ok": True})
+        if not self.server._concurrency_sem.acquire(blocking=False):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"message": "too many concurrent requests", "type": "server_busy"}})
             return
-        if self._request_path() == "/v1/models" and self.config.list_public_model_ids():
-            self._send_json(HTTPStatus.OK, self._models_payload())
-            return
-        status, body, headers = self._proxy_upstream_raw("HEAD", self.path)
-        self._copy_upstream_response(status, body, headers)
+        try:
+            if self._request_path() == "/health":
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if self._request_path() == "/v1/models" and self.config.list_public_model_ids():
+                self._send_json(HTTPStatus.OK, self._models_payload())
+                return
+            status, body, headers = self._proxy_upstream_raw("HEAD", self.path)
+            self._copy_upstream_response(status, body, headers)
+        finally:
+            self.server._concurrency_sem.release()
 
     def do_POST(self) -> None:
+        if not self.server._concurrency_sem.acquire(blocking=False):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"message": "too many concurrent requests", "type": "server_busy"}})
+            return
         try:
             request_path = self._request_path()
 
@@ -2175,6 +2200,8 @@ class ToolBridgeHandler(BaseHTTPRequestHandler):
                 self._send_anthropic_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), "api_error")
                 return
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {"message": str(exc), "type": "server_error"}})
+        finally:
+            self.server._concurrency_sem.release()
 
 
 def create_server(config: AppConfig) -> ThreadingHTTPServer:
